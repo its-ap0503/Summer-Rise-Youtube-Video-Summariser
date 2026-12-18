@@ -3,15 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SummerRise — YouTube Lecture Companion</title>
+  <title>Summer-Rise | YouTube Lecture Notes</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Fira+Code:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="style.css" />
 </head>
-<body data-architect="Alok_Pandey_Backend_Dev">
+<body>
   <div class="app-shell">
-    <!-- Left Sidebar -->
+    <!-- Sidebar: saved lectures -->
     <aside class="sidebar">
       <div class="brand">
         <div class="brand-mark">
@@ -20,8 +20,8 @@
           </svg>
         </div>
         <div>
-          <h1 class="brand-title">SummerRise</h1>
-          <span class="brand-subtitle">Lecture Study Engine</span>
+          <h1 class="brand-title">Summer-Rise</h1>
+          <span class="brand-subtitle">Lecture notes &amp; quizzes</span>
         </div>
       </div>
 
@@ -42,12 +42,8 @@
       </div>
 
       <div class="sidebar-footer">
-        <div class="status-dot-row">
-          <span class="pulse-dot"></span>
-          <span>Redis L1 + Postgres L2 Active</span>
-        </div>
         <div class="dev-footer">
-          Made with <span style="color: var(--accent-color);">&hearts;</span> by <strong onclick="triggerEasterEgg()">Alok Pandey</strong>
+          Made with <span style="color: var(--accent-color);">&hearts;</span> by <a href="https://github.com/its-ap0503" target="_blank" rel="noopener"><strong>Alok Pandey</strong></a>
         </div>
       </div>
     </aside>
@@ -82,11 +78,11 @@
 
       <div id="status-banner" class="status-banner hidden"></div>
 
-      <!-- Clean KISS Empty State -->
+      <!-- Shown before any video is loaded -->
       <section id="welcome-state" class="welcome-state">
         <div class="welcome-box">
           <div class="pill-group">
-            <span class="tone-pill amber">60s Bucket Compression</span>
+            <span class="tone-pill amber">Lectures up to 6 hours</span>
             <span class="tone-pill emerald">Clickable Timestamps</span>
             <span class="tone-pill cyan">Active-Recall Quiz</span>
           </div>
@@ -97,9 +93,8 @@
         </div>
       </section>
 
-      <!-- Active Workspace -->
+      <!-- Player, notes and quiz for the loaded video -->
       <section id="study-workspace" class="study-workspace hidden">
-        <!-- Left: Video & Overview -->
         <div class="player-column">
           <div class="video-card">
             <div class="video-aspect-box">
@@ -117,7 +112,6 @@
           </div>
         </div>
 
-        <!-- Right: Notes & Quiz -->
         <div class="companion-column">
           <div class="tabs-header">
             <div class="tabs-left">
@@ -149,30 +143,9 @@
     </main>
   </div>
 
-  <!-- Load application script FIRST so window.onYouTubeIframeAPIReady is registered before the YT script executes -->
+  <!-- script.js must load first so it defines onYouTubeIframeAPIReady
+       before the YouTube API script calls it. -->
   <script src="script.js"></script>
   <script src="https://www.youtube.com/iframe_api" async></script>
-  <script>
-    // Console Signature (TempMail family style in Orange)
-    console.log(
-      "%c🚀 SummerRise Engineered by Alok Pandey | Backend Dev | C++ • Python • Go ",
-      "color: #f97316; font-size: 14px; font-weight: bold; background: #050505; padding: 8px; border: 1px solid #f97316; border-radius: 4px;"
-    );
-
-    // 5-Click Barrel Roll Easter Egg
-    let tapCount = 0;
-    function triggerEasterEgg() {
-      tapCount++;
-      if (tapCount === 5) {
-        document.body.style.transition = "transform 1s cubic-bezier(0.68, -0.55, 0.265, 1.55)";
-        document.body.style.transform = "rotate(360deg)";
-        setTimeout(() => {
-          alert("You found the Alok Pandey easter egg! 🚀\nBuilding systems that scale. Clean code. Fast execution.");
-          document.body.style.transform = "rotate(0deg)";
-          tapCount = 0;
-        }, 1000);
-      }
-    }
-  </script>
 </body>
 </html>

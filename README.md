@@ -1,146 +1,152 @@
 # Summer-Rise
 
-**AI-powered YouTube video summariser with multi-tier caching, interactive revision quizzes, and clickable timestamps.**
+Paste a YouTube lecture link and get timestamped notes you can click to jump
+around the video, plus a short quiz to test yourself. Works for anything from
+a 5-minute explainer to a 6-hour course.
 
-[![Live Demo](https://img.shields.io/badge/Live%20Demo-summer--rise.techwithap.site-2ea44f?style=flat-square)](https://summer-rise.techwithap.site)
-[![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-Backend-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-L2%20Persistence-4169E1?style=flat-square&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
-[![Redis](https://img.shields.io/badge/Redis-L1%20Cache-DC382D?style=flat-square&logo=redis&logoColor=white)](https://redis.io/)
-[![Gemini API](https://img.shields.io/badge/Google-Gemini%20API-8E75B2?style=flat-square&logo=googlegemini&logoColor=white)](https://ai.google.dev/)
+Live: [summer-rise.techwithap.site](https://summer-rise.techwithap.site)
 
----
+Built with FastAPI, Gemini, Redis and PostgreSQL. The frontend is plain
+HTML/CSS/JS served by the same app.
 
-## Overview
-
-Summer-Rise converts long-form YouTube videos into structured study material in seconds. Built on a 3-tier backend architecture combining **FastAPI**, **Redis**, and **PostgreSQL**, it pairs the **Google Gemini API** with aggressive caching and atomic rate limiting to keep latency low and prevent redundant LLM calls on repeat requests.
-
-**Live Application:** [summer-rise.techwithap.site](https://summer-rise.techwithap.site)
-
----
-
-## Key Features
-
-- **Structured LLM Summaries:** Distils video transcripts into organised, easy-to-scan notes using the Gemini API.
-- **Transcript Windowing:** Splits long transcripts into manageable chunks so extended lectures and podcasts are processed cleanly without losing context.
-- **Interactive Revision Quizzes:** Generates topic-focused quizzes from video content to reinforce active recall.
-- **Clickable Video Timestamps:** Links key takeaways directly to their exact moments in the source YouTube video.
-- **Multi-Tier Caching (L1 + L2):** Serves repeat lookups from Redis (L1) first, falls back to PostgreSQL (L2) for persistent history, and invokes the Gemini API only on a cache miss.
-- **Atomic Rate Limiting:** Protects backend resources and LLM quota using `slowapi` backed by Redis.
-- **Revision History:** Persists processed video summaries and revision metadata for quick retrieval.
-
----
-
-## Architecture
-
-Summer-Rise follows a 3-tier request lifecycle designed to minimise LLM API spend and response latency:
+## How it works
 
 ```text
-Client (Static Frontend served by FastAPI)
-   │
-   ▼
-FastAPI Backend + slowapi (Atomic Rate Limiting)
-   │
-   ├── 1. Check L1 Cache ────────► Redis (Sub-millisecond cache hit)
-   │        │ (miss)
-   ├── 2. Check L2 Storage ──────► PostgreSQL via SQLAlchemy (Persistent lookup)
-   │        │ (miss)
-   └── 3. Process Video ─────────► Transcript Windowing ──► Gemini API
-                                                                │
-                                        Populate L1 + L2 ◄──────┘
+Browser ── POST /api/summarize ──► FastAPI
+                                     │
+                                     ├─ Redis has it?       → 200 + summary
+                                     ├─ PostgreSQL has it?  → 200 + summary (and refill Redis)
+                                     └─ otherwise           → 202 + job id, start background job
+                                                                    │
+Browser ── GET /api/jobs/{id} every 2 s ◄── progress ───────────────┤
+                                                                    ▼
+                                          1. fetch transcript (YouTube)
+                                          2. short video: one Gemini call
+                                             long video:  split into ~12 min parts,
+                                                          summarise parts in parallel,
+                                                          then one call to combine
+                                          3. save to PostgreSQL + Redis
 ```
 
-- **FastAPI** handles API routing, transcript windowing, Gemini orchestration, and static frontend asset delivery from a single service.
-- **Redis** acts as both the high-speed L1 cache for hot video summaries and the state backend for atomic rate limiting.
-- **PostgreSQL** (via SQLAlchemy) provides durable L2 storage for summaries, quiz payloads, and revision history.
+### Long videos
 
----
+Sending a 3-hour transcript to Gemini in one request used to fail: the input
+fits, but the answer (dozens of notes plus a quiz) is longer than the model's
+output limit, so the JSON came back cut off. The request also ran past the
+proxy timeouts in front of the app.
 
-## Tech Stack
+Now:
 
-| Layer | Technology |
-| :--- | :--- |
-| **Backend Framework** | Python, FastAPI |
-| **AI / LLM** | Google Gemini API |
-| **L1 Caching** | Redis |
-| **L2 Persistence & ORM** | PostgreSQL, SQLAlchemy |
-| **Rate Limiting** | `slowapi` (Redis-backed) |
-| **Frontend** | Static web assets served via FastAPI |
-| **Deployment & Server** | Render, Gunicorn, Uvicorn workers |
+- **The request returns at once.** The work runs as a background job and the
+  browser polls for progress ("Summarised 9 of 15 parts").
+- **Long transcripts are split into parts** that are summarised in parallel
+  (map), then the short per-part results are combined into a title, overview
+  and quiz (reduce). Every call has a small answer, so nothing is cut off, and
+  a 3-hour video takes roughly as long as two or three short ones.
+- **Timestamps are checked.** Each note's time is moved to the start of a real
+  transcript chunk inside the part it came from, so a made-up timestamp from
+  the model can't send you to the wrong place.
+- **No transcript?** Gemini watches the video itself, cut into 20-minute clips
+  at low media resolution, then the same combine step runs.
+- **One job per video.** A Redis lock means 50 people pasting the same link
+  start one job, not 50. The lock expires by itself if a worker dies.
+- **Retries.** Gemini calls are retried with exponential backoff on 429 and
+  5xx errors, and the number of calls running at once is capped per process.
 
----
+### Caching
 
-## API Reference
+| Layer      | What it stores                     | Lifetime |
+| ---------- | ---------------------------------- | -------- |
+| Redis      | finished summaries, job progress   | 24 h / 1 h |
+| PostgreSQL | finished summaries (history)       | permanent |
 
-| Method | Endpoint | Description |
-| :--- | :--- | :--- |
-| `POST` | `/api/summarize` | Accepts a YouTube video URL, checks L1/L2 caches, processes the windowed transcript via Gemini on a cache miss, and returns the structured summary, clickable timestamps, and revision quiz. |
-| `GET` | `/api/history` | Returns previously generated summaries and revision metadata stored in PostgreSQL. |
+If Redis is down the app still works, just without the fast path. If
+PostgreSQL is down summaries still work but the history sidebar is empty.
 
-Interactive OpenAPI documentation is available locally at `/docs` (Swagger UI) and `/redoc` when running the server.
+## API
 
----
+| Method | Path | What it does |
+| ------ | ---- | ------------ |
+| `POST` | `/api/summarize` | `{"url": "..."}`. Returns `200` with the summary if it's saved, otherwise `202` with a job to poll. |
+| `GET`  | `/api/jobs/{video_id}` | Job status: `queued`, `running` (with progress), `done` (with summary) or `failed` (with a message). |
+| `GET`  | `/api/summaries/{video_id}` | A saved summary, or `404`. |
+| `GET`  | `/api/history?limit=20` | Recently summarised videos. |
+| `GET`  | `/api/health` | Whether Redis and PostgreSQL are reachable. |
 
-## Local Setup
+Swagger UI is at `/docs` when the server is running.
 
-### Prerequisites
+## Project layout
 
-- Python 3.10+
-- PostgreSQL instance (local or hosted)
-- Redis instance (local or hosted)
-- A Google Gemini API key
-
-### 1. Clone the Repository
-
-```bash
-git clone [https://github.com/its-ap0503/YouTube-Video-Summariser.git](https://github.com/its-ap0503/YouTube-Video-Summariser.git)
-cd YouTube-Video-Summariser
+```text
+app/
+  main.py                  routes
+  core/config.py           all settings (env vars)
+  schemas/video.py         request/response models and the JSON shapes asked of Gemini
+  services/
+    transcript_service.py  URL parsing, transcript download, chunking, splitting
+    llm_service.py         Gemini calls: single pass, map-reduce, video fallback
+    pipeline.py            the background job that ties it together
+    job_store.py           job status + per-video lock in Redis
+    cache_service.py       Redis summary cache and rate limiting
+  db/database.py           PostgreSQL table and queries
+frontend/                  index.html, style.css, script.js
+tests/                     pytest suite (no network or API key needed)
 ```
 
-### 2. Create a Virtual Environment and Install Dependencies
+## Running locally
+
+You need Python 3.11+, PostgreSQL, Redis and a
+[Gemini API key](https://aistudio.google.com/apikey).
 
 ```bash
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
+git clone https://github.com/its-ap0503/Summer-Rise-Youtube-Video-Summariser.git
+cd Summer-Rise-Youtube-Video-Summariser
+python -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
+cp .env.example .env        # then add your GEMINI_API_KEY
+uvicorn app.main:app --reload
 ```
 
-### 3. Configure Environment Variables
+Open http://localhost:8000.
 
-Create a `.env` file in the project root with your credentials:
-
-```env
-GEMINI_API_KEY=your_gemini_api_key
-DATABASE_URL=postgresql://user:password@localhost:5432/summer_rise
-REDIS_URL=redis://localhost:6379/0
-```
-
-### 4. Run the Application
-
-**Development (with auto-reload):**
+In production:
 
 ```bash
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+gunicorn app.main:app -k uvicorn.workers.UvicornWorker -w 2 --timeout 60 --graceful-timeout 30
 ```
 
-**Production (Gunicorn + Uvicorn workers, matching Render setup):**
+All settings, with defaults and an explanation of each, are in
+[`app/core/config.py`](app/core/config.py).
+
+## Tests
 
 ```bash
-gunicorn app.main:app -k uvicorn.workers.UvicornWorker --bind 0.0.0.0:8000
+pip install -r requirements-dev.txt
+pytest
 ```
 
-Open `http://localhost:8000` in your browser.
+The tests fake YouTube, Gemini and Redis, so they run offline in about a
+second. They cover URL parsing, chunking, the map-reduce path for a 3-hour
+video, timestamp snapping, retries and failures, the one-job-per-video lock,
+rate limiting and the full HTTP flow.
 
----
+To click through the UI without an API key, run the real app with fake
+YouTube and Gemini (PostgreSQL and Redis must be running):
 
-## Deployment
+```bash
+python -m tests.e2e.serve_with_fakes
+```
 
-The production instance runs on **Render** behind Gunicorn with Uvicorn workers, serving both the FastAPI endpoints and the static frontend assets under the custom domain [summer-rise.techwithap.site](https://summer-rise.techwithap.site).
+## Limits
 
----
+- Videos longer than 6 hours are refused (`MAX_VIDEO_SECONDS`).
+- Background jobs run inside the web process. If the server restarts mid-job
+  the job is reported as failed and the user can retry. A separate worker
+  queue (Celery, RQ, Arq) would survive restarts; it wasn't worth the extra
+  service at this scale.
+- YouTube often blocks transcript requests from cloud IPs. Set `PROXY_URL`, or
+  rely on the video fallback.
 
 ## Author
 
-**Alok Pandey**  
-GitHub: [@its-ap0503](https://github.com/its-ap0503)  
-Live Project: [summer-rise.techwithap.site](https://summer-rise.techwithap.site)
+Alok Pandey · [@its-ap0503](https://github.com/its-ap0503)
