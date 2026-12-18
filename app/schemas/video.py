@@ -1,90 +1,119 @@
+"""
+Pydantic models that describe the data going in and out of the app.
+
+There are two groups:
+
+1. API models (VideoRequest, VideoSummaryResponse, JobResponse) - what the
+   browser sends and receives. VideoSummaryResponse is also what we store in
+   Redis and PostgreSQL, so changing it changes the stored format.
+
+2. LLM models (SegmentDigest, FinalDigest) - the exact JSON shapes we ask
+   Gemini to return. Gemini's "structured output" mode is given these
+   classes as a schema, so its reply is guaranteed to parse into them.
+   The `description` texts are read by the model, so they double as
+   instructions.
+"""
+
+from enum import Enum
+
 from pydantic import BaseModel, Field
+
+# ============================================================== API models
 
 
 class VideoRequest(BaseModel):
-    """Request payload containing the YouTube video URL."""
-
     url: str = Field(
-        # ... refers to the  mandatory field
         ...,
-        description="Valid YouTube URL (standard, shortened, embed, etc.)",
-        example="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        max_length=500,
+        description="Any common YouTube link: watch, youtu.be, shorts, embed or live.",
+        examples=["https://www.youtube.com/watch?v=dQw4w9WgXcQ"],
     )
 
 
 class TimestampedNote(BaseModel):
-    """A single timestamped revision note anchored to a transcript window."""
-
-    timestamp: str = Field(
-        ...,
-        description="Formatted MM:SS timestamp for UI display",
-        example="05:20",
-    )
-    start_seconds: int = Field(
-        ...,
-        description="Integer timestamp in seconds for YouTube IFrame seekTo()",
-        example=320,
-    )
-    heading: str = Field(
-        ...,
-        description="Concise sub-topic title",
-        example="Introduction to B-Tree Indexing",
-    )
-    summary: str = Field(
-        ...,
-        description="2-3 sentence technical summary of the concept",
-        example="B-Trees maintain sorted data and allow searches, sequential access, insertions, and deletions in logarithmic time.",
-    )
+    timestamp: str = Field(..., description="Start time shown in the UI, MM:SS or HH:MM:SS.")
+    start_seconds: int = Field(..., description="Start time in whole seconds from the start of the video.")
+    heading: str = Field(..., description="Short title of this topic (max ~8 words).")
+    summary: str = Field(..., description="2-3 sentence explanation of this topic.")
 
 
 class QuizQuestion(BaseModel):
-    """Self-assessment multiple-choice quiz question for exam revision."""
-
-    question: str = Field(
-        ...,
-        description="Conceptual question testing understanding of the lecture segment",
-        example="What is the time complexity of search operations in a balanced B-Tree?",
-    )
-    options: list[str] = Field(
-        ...,
-        description="Exactly 4 multiple choice options",
-        example=["O(1)", "O(log n)", "O(n)", "O(n log n)"],
-    )
-    correct_answer: str = Field(
-        ...,
-        description="The exact string matching the correct option",
-        example="O(log n)",
-    )
-    explanation: str = Field(
-        ...,
-        description="Detailed explanation of why the correct answer is right",
-        example="Balanced B-Trees keep keys sorted and maintain a height of log_b(n), resulting in logarithmic search times.",
-    )
+    question: str = Field(..., description="Question testing understanding of a key idea.")
+    options: list[str] = Field(..., description="Exactly 4 answer options.")
+    correct_answer: str = Field(..., description="Copied exactly from one of the options.")
+    explanation: str = Field(..., description="Why the correct answer is right.")
 
 
 class VideoSummaryResponse(BaseModel):
-    """Root response schema containing the complete structured study companion package."""
+    """The finished study guide for one video."""
 
-    video_id: str = Field(
-        ...,
-        description="11-character unique YouTube video identifier",
-        example="dQw4w9WgXcQ",
+    video_id: str = Field(..., description="11-character YouTube video id.")
+    title: str = Field(..., description="Descriptive title of the video.")
+    overview: str = Field(..., description="3-sentence overview of the whole video.")
+    notes: list[TimestampedNote] = Field(..., description="Notes in chronological order.")
+    quiz: list[QuizQuestion] = Field(..., description="Multiple choice revision questions.")
+
+
+class JobStatus(str, Enum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+
+
+class JobResponse(BaseModel):
+    """
+    What the browser gets back from POST /api/summarize and while polling
+    GET /api/jobs/{job_id}.
+
+    The job id is simply the video id: there is never more than one job per
+    video, so the browser and the server agree on the id without having to
+    store anything extra.
+    """
+
+    job_id: str
+    status: JobStatus
+    # Human readable progress, e.g. "Summarising part 3 of 12".
+    stage: str = ""
+    progress_done: int = 0
+    progress_total: int = 0
+    error: str | None = None
+    # Only set when status == "done".
+    summary: VideoSummaryResponse | None = None
+
+
+# ============================================================== LLM models
+
+
+class SinglePassDigest(BaseModel):
+    """What Gemini returns for a short video summarised in one call."""
+
+    title: str = Field(..., description="Descriptive title of the video.")
+    overview: str = Field(..., description="3-sentence overview of the whole video.")
+    notes: list[TimestampedNote] = Field(
+        ..., description="Chronological notes. Use the start times given in the transcript."
     )
-    title: str = Field(
-        ...,
-        description="Inferred professional title of the lecture",
-        example="Advanced Database Indexing & B-Trees",
-    )
-    overview: str = Field(
-        ...,
-        description="High-level 3-sentence summary of the entire video content",
-        example="This lecture explores underlying database indexing strategies, contrasting hash indexes with balanced B-Trees and analyzing disk I/O performance characteristics.",
-    )
+    quiz: list[QuizQuestion] = Field(..., description="3 to 5 multiple choice questions.")
+
+
+class SegmentDigest(BaseModel):
+    """What Gemini returns for ONE part of a long video (the "map" step)."""
+
     notes: list[TimestampedNote] = Field(
         ...,
-        description="Chronological list of timestamped revision notes",
+        description="2 to 5 notes covering this part in order. Use the start times given in the transcript.",
     )
-    quiz: list[QuizQuestion] = Field(
+    key_points: list[str] = Field(
         ...,
-        description="List of self-test quiz questions generated from lecture content",
+        description="3 to 6 one-sentence facts or ideas from this part that would make good exam questions.",
+    )
+
+
+class FinalDigest(BaseModel):
+    """What Gemini returns when combining all parts (the "reduce" step)."""
+
+    title: str = Field(..., description="Descriptive title for the whole video.")
+    overview: str = Field(..., description="3-sentence overview of the whole video.")
+    quiz: list[QuizQuestion] = Field(
+        ..., description="5 to 8 questions spread across the whole video."
     )

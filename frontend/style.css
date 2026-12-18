@@ -1,23 +1,23 @@
 /* ==========================================================================
-   1. Sunrise Orange & True Black Base Styles (TempMail Aesthetic)
+   1. Colours (dark theme is the default)
    ========================================================================== */
 :root,
 :root[data-theme="dark"] {
-  --bg-color: #050505;               /* Deep True Black (from TempMail) */
-  --card-bg: #111111;                /* Slightly raised black (from TempMail) */
-  --bg-elevated: #18181b;            /* Inner nested card surface */
+  --bg-color: #050505;               /* page background */
+  --card-bg: #111111;                /* cards */
+  --bg-elevated: #18181b;            /* cards inside cards */
   --bg-hover: #222226;
 
-  --accent-color: #f97316;           /* Vibrant Sunrise Orange */
+  --accent-color: #f97316;
   --accent-glow: rgba(249, 115, 22, 0.25);
   --accent-soft: rgba(249, 115, 22, 0.14);
-  --button-hover: #ea580c;           /* Darker Sunrise Orange */
+  --button-hover: #ea580c;
 
   --text-color: #f8fafc;
   --muted-color: #71717a;
   --border-color: #27272a;
 
-  /* Semantic status & quiz feedback colors */
+  /* quiz right / wrong colours */
   --emerald: #10b981;
   --emerald-soft: rgba(16, 185, 129, 0.14);
   --danger: #ef4444;
@@ -25,12 +25,10 @@
 }
 
 /* ==========================================================================
-   2. Light Theme Override (Warm Sunrise / Cream feel)
-   Supports both [data-theme="light"] and body.light-theme
+   2. Light theme (toggled from the top bar)
    ========================================================================== */
-:root[data-theme="light"],
-body.light-theme {
-  --bg-color: #fff7ed;               /* Warm sunrise tint (matches TempMail #f0fdf4) */
+:root[data-theme="light"] {
+  --bg-color: #fff7ed;
   --card-bg: #ffffff;
   --bg-elevated: #ffedd5;
   --bg-hover: #fed7aa;
@@ -85,7 +83,7 @@ body {
   position: relative;
 }
 
-/* TempMail signature top accent line */
+/* thin accent line along the top of the page */
 .sidebar::before {
   content: '';
   position: absolute;
@@ -123,7 +121,7 @@ body {
   letter-spacing: -0.5px;
 }
 
-/* Signature TempMail colored dot after title */
+/* accent dot after the brand name */
 .brand-title::after {
   content: '.';
   color: var(--accent-color);
@@ -228,32 +226,17 @@ body {
   gap: 0.6rem;
 }
 
-.status-dot-row {
-  display: flex;
-  align-items: center;
-  gap: 0.55rem;
-  font-family: 'Fira Code', monospace;
-  font-size: 0.72rem;
-  color: var(--muted-color);
-}
-
-.pulse-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--accent-color);
-  box-shadow: 0 0 8px var(--accent-color);
-}
-
 .dev-footer {
   color: var(--muted-color);
   font-size: 0.78rem;
 }
 
+.dev-footer a {
+  text-decoration: none;
+}
+
 .dev-footer strong {
   color: var(--accent-color);
-  cursor: pointer;
-  user-select: none;
   transition: color 0.3s ease, text-shadow 0.3s ease;
 }
 
@@ -263,7 +246,7 @@ body {
 }
 
 /* ==========================================================================
-   4. Topbar & TempMail-Style Input / Buttons
+   4. Top bar: URL input and buttons
    ========================================================================== */
 .workspace {
   display: flex;
@@ -360,7 +343,7 @@ body {
   box-shadow: none;
 }
 
-/* TempMail pill toggle button */
+/* theme toggle */
 .theme-btn {
   background: transparent;
   border: 1px solid var(--border-color);
@@ -402,7 +385,7 @@ body {
 }
 
 /* ==========================================================================
-   5. Welcome State & TempMail Card Surfaces
+   5. Welcome screen and card surfaces
    ========================================================================== */
 .welcome-state {
   flex: 1;
@@ -423,7 +406,7 @@ body {
   overflow: hidden;
 }
 
-/* Subtle 2px orange accent line at the top of every card (TempMail signature) */
+/* accent line along the top of every card */
 .welcome-box::before,
 .video-card::before,
 .overview-card::before,
@@ -483,7 +466,7 @@ body {
 }
 
 /* ==========================================================================
-   6. Active Study Workspace (Video + Notes + Quiz)
+   6. Study workspace: video and overview
    ========================================================================== */
 .study-workspace {
   flex: 1;
@@ -558,7 +541,7 @@ body {
 }
 
 /* ==========================================================================
-   7. Companion Column: Timestamped Notes & Quiz
+   7. Notes and quiz column
    ========================================================================== */
 .companion-column {
   display: flex;
@@ -633,7 +616,7 @@ body {
   gap: 0.9rem;
 }
 
-/* Note Card styled like TempMail's .message-card */
+/* one timestamped note */
 .note-card {
   background-color: var(--bg-color);
   border: 1px solid var(--border-color);
@@ -687,7 +670,7 @@ body {
   line-height: 1.55;
 }
 
-/* Secondary Outline Button (matches TempMail #btn-refresh) */
+/* outline button (Copy Notes, Reset Quiz) */
 .secondary-btn {
   background-color: transparent;
   border: 1px solid var(--border-color);
@@ -707,7 +690,7 @@ body {
   box-shadow: 0 0 10px var(--accent-glow);
 }
 
-/* Quiz Components */
+/* quiz */
 .quiz-score-bar {
   display: flex;
   justify-content: space-between;
@@ -810,7 +793,7 @@ body {
 }
 
 /* ==========================================================================
-   8. Mobile & Tablet Responsiveness
+   8. Smaller screens
    ========================================================================== */
 @media (max-width: 1024px) {
   body {

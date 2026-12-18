@@ -1,9 +1,24 @@
-import logging
-from datetime import datetime
-from typing import Any, Generator
+"""
+PostgreSQL: the permanent store (L2). Redis forgets a summary after 24
+hours; PostgreSQL keeps it for good and also powers the history sidebar.
 
-from sqlalchemy import DateTime, String, Text, create_engine, func, select
-from sqlalchemy.dialects.postgresql import JSONB
+Table design: one row per video.
+  - video_id is the primary key, so looking up a video is a single index hit.
+  - title / overview are normal columns because the sidebar lists them.
+  - notes / quiz are JSONB: they are always read and written as a whole
+    together with their video, so splitting them into child tables would
+    only add JOINs without any benefit.
+  - created_at has an index because the sidebar sorts by it.
+"""
+
+import logging
+from collections.abc import Generator
+from datetime import datetime
+from typing import Any
+
+from pydantic import ValidationError
+from sqlalchemy import DateTime, String, Text, create_engine, func, select, text
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -12,72 +27,59 @@ from app.schemas.video import VideoSummaryResponse
 
 logger = logging.getLogger(__name__)
 
-# 1. Normalize legacy cloud Postgres URI scheme ("postgres://" -> "postgresql://")
-raw_db_url = settings.DATABASE_URL
-if raw_db_url.startswith("postgres://"):
-    raw_db_url = raw_db_url.replace("postgres://", "postgresql://", 1)
+# Render/Heroku hand out URLs starting with "postgres://", which SQLAlchemy
+# no longer accepts. Rewrite it and pick the psycopg (v3) driver explicitly.
+_db_url = settings.DATABASE_URL
+for old in ("postgres://", "postgresql://"):
+    if _db_url.startswith(old):
+        _db_url = "postgresql+psycopg://" + _db_url[len(old):]
+        break
 
-# 2. Initialize the SQLAlchemy Engine & QueuePool
+# The engine owns a pool of open connections that requests borrow and
+# return, instead of opening a new TCP + TLS connection every time.
 engine = create_engine(
-    raw_db_url,
-    pool_pre_ping=True,
+    _db_url,
+    pool_pre_ping=True,  # test a pooled connection before using it (DB restarts, idle timeouts)
     pool_size=5,
     max_overflow=10,
-    pool_recycle=1800,
+    pool_recycle=1800,  # replace connections older than 30 min
+    connect_args={"connect_timeout": 5},  # fail fast if the DB is unreachable
 )
 
-# 3. Create the transactional Session factory
-SessionLocal = sessionmaker(
-    autocommit=False,
-    autoflush=False,
-    bind=engine,
-)
+SessionLocal = sessionmaker(bind=engine, autoflush=False)
 
 
-# 4. Define the SQLAlchemy 2.0 Declarative Base & Hybrid ORM Model
 class Base(DeclarativeBase):
-    """Base class for all SQLAlchemy ORM models."""
     pass
 
 
 class VideoSummaryModel(Base):
-    """ORM model mapping to the 'video_summaries' table in PostgreSQL.
-
-    Combines B-Tree indexed relational columns with binary JSONB columns.
-    """
-
     __tablename__ = "video_summaries"
 
-    # Primary Key (Automatically creates a unique B-Tree index in PostgreSQL)
     video_id: Mapped[str] = mapped_column(String(11), primary_key=True)
-
-    # Relational metadata columns for fast sidebar/history queries
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     overview: Mapped[str] = mapped_column(Text, nullable=False)
-
-    # Decomposed binary JSON (JSONB) columns for zero-JOIN nested reads
     notes: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
     quiz: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
-
-    # Server-side UTC timestamp indexed for fast chronological sorting
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
-        nullable=False,
-        index=True,
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
     )
 
 
 def init_db() -> None:
-    """Creates database tables on startup if they do not already exist."""
-    Base.metadata.create_all(bind=engine)
+    """
+    Create the table if it doesn't exist yet. A database outage at startup
+    is logged instead of crashing the app: summaries still work through
+    Redis and Gemini, and the sidebar comes back once the DB does.
+    """
+    try:
+        Base.metadata.create_all(bind=engine)
+    except SQLAlchemyError as e:
+        logger.error("Could not initialise the database: %s", e)
 
 
 def get_db() -> Generator[Session, None, None]:
-    """FastAPI Dependency that provides a transactional database session per request
-
-    and guarantees returning the TCP connection to QueuePool upon completion.
-    """
+    """FastAPI dependency: one session per request, always closed afterwards."""
     db = SessionLocal()
     try:
         yield db
@@ -86,17 +88,16 @@ def get_db() -> Generator[Session, None, None]:
 
 
 def get_summary_from_db(db: Session, video_id: str) -> VideoSummaryResponse | None:
-    """Tier 2 Read: Fetches a saved video summary from PostgreSQL by its Primary Key.
-
-    Runs in O(log N) time via the B-Tree primary key index.
-    """
     try:
         record = db.get(VideoSummaryModel, video_id)
-        if record is None:
-            logger.info(f"Postgres L2 MISS for video_id={video_id}")
-            return None
+    except SQLAlchemyError as e:
+        logger.error("DB read failed for %s: %s", video_id, e)
+        return None
 
-        logger.info(f"Postgres L2 HIT for video_id={video_id}")
+    if record is None:
+        return None
+
+    try:
         return VideoSummaryResponse(
             video_id=record.video_id,
             title=record.title,
@@ -104,70 +105,76 @@ def get_summary_from_db(db: Session, video_id: str) -> VideoSummaryResponse | No
             notes=record.notes,
             quiz=record.quiz,
         )
-
-    except SQLAlchemyError as e:
-        logger.error(f"Postgres error during GET for video_id={video_id}: {e}")
+    except ValidationError as e:
+        # Row written by an incompatible older version: regenerate it.
+        logger.warning("Stored summary for %s has an outdated format: %s", video_id, e)
         return None
 
 
-def save_summary_to_db(db: Session, summary: VideoSummaryResponse) -> bool:
-    """Tier 2 Write: Persists a validated VideoSummaryResponse into PostgreSQL.
-
-    Uses db.merge() for idempotent upserts to prevent duplicate-key crashes
-    if two concurrent requests summarize the same video simultaneously.
+def save_summary(summary: VideoSummaryResponse) -> None:
     """
+    Insert or update the row for this video ("upsert").
+
+    Opens its own session because it's called from a background job, after
+    the HTTP request that started the job has already finished.
+
+    INSERT ... ON CONFLICT DO UPDATE is a single atomic statement, so two
+    workers saving the same video at the same time can't crash on a
+    duplicate primary key.
+    """
+    values = {
+        "video_id": summary.video_id,
+        "title": summary.title,
+        "overview": summary.overview,
+        "notes": [n.model_dump() for n in summary.notes],
+        "quiz": [q.model_dump() for q in summary.quiz],
+    }
+    stmt = insert(VideoSummaryModel).values(**values)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[VideoSummaryModel.video_id],
+        set_={k: stmt.excluded[k] for k in values if k != "video_id"},
+    )
     try:
-        db_record = VideoSummaryModel(
-            video_id=summary.video_id,
-            title=summary.title,
-            overview=summary.overview,
-            # Convert Pydantic sub-models into native Python dicts for JSONB storage
-            notes=[note.model_dump() for note in summary.notes],
-            quiz=[q.model_dump() for q in summary.quiz],
-        )
-
-        # merge() checks if the Primary Key already exists and updates or inserts safely
-        db.merge(db_record)
-        db.commit()
-        logger.info(f"Saved summary for video_id={summary.video_id} to PostgreSQL")
-        return True
-
+        with SessionLocal() as db, db.begin():
+            db.execute(stmt)
     except SQLAlchemyError as e:
-        # Mandatory rollback to clear the aborted transaction state on the connection
-        db.rollback()
-        logger.error(f"Postgres error during SAVE for video_id={summary.video_id}: {e}")
-        return False
+        # Not fatal: the user still gets the summary and Redis caches it.
+        logger.error("DB save failed for %s: %s", summary.video_id, e)
 
 
 def get_recent_summaries(db: Session, limit: int = 20) -> list[dict[str, Any]]:
-    """Fetches lightweight metadata for the most recently summarized lectures.
-
-    Uses explicit column projection to skip reading heavy JSONB blobs from disk.
-    """
-    try:
-        stmt = (
-            select(
-                VideoSummaryModel.video_id,
-                VideoSummaryModel.title,
-                VideoSummaryModel.overview,
-                VideoSummaryModel.created_at,
-            )
-            .order_by(VideoSummaryModel.created_at.desc())
-            .limit(limit)
+    """Newest first. Only selects the small columns, never the JSONB blobs."""
+    stmt = (
+        select(
+            VideoSummaryModel.video_id,
+            VideoSummaryModel.title,
+            VideoSummaryModel.overview,
+            VideoSummaryModel.created_at,
         )
-
+        .order_by(VideoSummaryModel.created_at.desc())
+        .limit(limit)
+    )
+    try:
         rows = db.execute(stmt).all()
-
-        return [
-            {
-                "video_id": row.video_id,
-                "title": row.title,
-                "overview": row.overview,
-                "created_at": row.created_at.isoformat() if row.created_at else None,
-            }
-            for row in rows
-        ]
-
     except SQLAlchemyError as e:
-        logger.error(f"Postgres error fetching recent history: {e}")
+        logger.error("DB history query failed: %s", e)
         return []
+
+    return [
+        {
+            "video_id": row.video_id,
+            "title": row.title,
+            "overview": row.overview,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        }
+        for row in rows
+    ]
+
+
+def db_is_up() -> bool:
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return True
+    except SQLAlchemyError:
+        return False

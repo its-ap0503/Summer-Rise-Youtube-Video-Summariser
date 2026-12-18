@@ -1,8 +1,24 @@
-import logging
-import redis
-from redis.exceptions import RedisError
-from pydantic import ValidationError
+"""
+Redis: the fast first stop for every request.
 
+Redis is used for three things, all in this file:
+
+1. The L1 summary cache (get_cached_summary / set_cached_summary).
+2. The request rate limiter (slowapi, `limiter` below).
+3. A stricter limiter that only counts new Gemini jobs (allow_new_job).
+
+The app must keep working when Redis is down, only slower. So every Redis
+call catches RedisError and carries on ("fails open"): a cache miss falls
+through to PostgreSQL, and the limiters let the request through.
+"""
+
+import logging
+import time
+
+import redis
+from fastapi import Request
+from pydantic import ValidationError
+from redis.exceptions import RedisError
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 
@@ -11,42 +27,15 @@ from app.schemas.video import VideoSummaryResponse
 
 logger = logging.getLogger(__name__)
 
-# Namespace prefixes to prevent key collisions in shared Redis instances
-SUMMARY_KEY_PREFIX = "YouTube_video_summariser:summary:"
-RATELIMIT_KEY_PREFIX = "YouTube_video_summariser:ratelimit:"
-from fastapi import Request
-from slowapi import Limiter
-from slowapi.util import get_remote_address
+# Prefixes so our keys can't clash with other apps sharing the same Redis.
+KEY_PREFIX = "YouTube_video_summariser"
+SUMMARY_KEY_PREFIX = f"{KEY_PREFIX}:summary:"
+NEW_JOB_LIMIT_PREFIX = f"{KEY_PREFIX}:newjobs:"
 
-
-def get_real_client_ip(request: Request) -> str:
-    """Extracts the true user IP behind Cloudflare and Render reverse proxies."""
-    # 1. Cloudflare header (summer-rise.techwithap.site)
-    cf_ip = request.headers.get("CF-Connecting-IP")
-    if cf_ip:
-        return cf_ip.strip()
-
-    # 2. Standard Render / AWS ALB proxy header (first IP in comma-separated list)
-    forwarded_for = request.headers.get("X-Forwarded-For")
-    if forwarded_for:
-        return forwarded_for.split(",")[0].strip()
-
-    # 3. Localhost fallback
-    return get_remote_address(request)
-
-# Initialize slowapi Limiter backed by our Redis URL
-# in_memory_fallback_enabled=True ensures fail-open resiliency if Redis is down
-
-limiter = Limiter(
-    key_func=get_real_client_ip,
-    storage_uri=settings.REDIS_URL,
-    in_memory_fallback_enabled=True,
-    swallow_errors=True,
-)
-
-# Initialize a module-level Redis client backed by an internal TCP Connection Pool
+# One client per process. It keeps a pool of connections internally. The
+# short timeouts mean a dead Redis costs us at most ~1s, not a hung request.
 redis_client = redis.from_url(
-    url=settings.REDIS_URL,
+    settings.REDIS_URL,
     decode_responses=True,
     socket_connect_timeout=1.0,
     socket_timeout=1.0,
@@ -54,63 +43,99 @@ redis_client = redis.from_url(
 )
 
 
-def get_cached_summary(video_id: str) -> VideoSummaryResponse | None:
-    """Retrieves a cached video summary from Redis in O(1) time.
+# ------------------------------------------------------------- client IP
 
-    Fails open (returns None) if Redis is unreachable or if cached schema is stale.
+
+def get_client_ip(request: Request) -> str:
     """
-    cache_key = f"{SUMMARY_KEY_PREFIX}{video_id}"
+    The user's real IP, used as the rate-limit key.
+
+    In production the app sits behind Cloudflare and Render, so the TCP
+    connection comes from a proxy and the real IP is in a header. Those
+    headers can be faked by anyone who reaches the app directly, so they're
+    only trusted when TRUST_PROXY_HEADERS is on.
+    """
+    if settings.TRUST_PROXY_HEADERS:
+        cf_ip = request.headers.get("CF-Connecting-IP")
+        if cf_ip:
+            return cf_ip.strip()
+        forwarded_for = request.headers.get("X-Forwarded-For")
+        if forwarded_for:
+            # "client, proxy1, proxy2" -> the first entry is the client.
+            return forwarded_for.split(",")[0].strip()
+    return get_remote_address(request)
+
+
+# slowapi stores its counters in Redis so all workers share one limit. If
+# Redis is unreachable it switches to in-memory counters instead of failing.
+limiter = Limiter(
+    key_func=get_client_ip,
+    storage_uri=settings.REDIS_URL,
+    in_memory_fallback_enabled=True,
+    swallow_errors=True,
+)
+
+
+def allow_new_job(client_ip: str) -> bool:
+    """
+    Fixed-window counter: at most RATE_LIMIT_MAX_REQUESTS new Gemini jobs
+    per client per RATE_LIMIT_WINDOW_SECONDS.
+
+    INCR and EXPIRE are sent together in one MULTI/EXEC transaction, so two
+    requests arriving at the same moment can't both read "4" and both pass.
+    """
+    window = int(time.time() // settings.RATE_LIMIT_WINDOW_SECONDS)
+    key = f"{NEW_JOB_LIMIT_PREFIX}{client_ip}:{window}"
+    try:
+        pipe = redis_client.pipeline(transaction=True)
+        pipe.incr(key)
+        pipe.expire(key, settings.RATE_LIMIT_WINDOW_SECONDS)
+        count, _ = pipe.execute()
+        return count <= settings.RATE_LIMIT_MAX_REQUESTS
+    except RedisError as e:
+        logger.warning("Redis unavailable for new-job limit, allowing request: %s", e)
+        return True
+
+
+# ---------------------------------------------------------- summary cache
+
+
+def get_cached_summary(video_id: str) -> VideoSummaryResponse | None:
+    key = f"{SUMMARY_KEY_PREFIX}{video_id}"
+    try:
+        raw_json = redis_client.get(key)
+    except RedisError as e:
+        logger.warning("Redis GET failed for %s: %s", key, e)
+        return None
+
+    if raw_json is None:
+        return None
 
     try:
-        raw_json = redis_client.get(cache_key)
-        if raw_json is None:
-            logger.info(f"Cache MISS for video_id={video_id}")
-            return None
-
-        logger.info(f"Cache HIT for video_id={video_id}")
-        # Fast-path Rust deserialization directly from JSON string to Pydantic model
         return VideoSummaryResponse.model_validate_json(raw_json)
-
-    except ValidationError as e:
-        # Poison-Pill Self-Healing: Our Python Pydantic schema changed after this video was cached
-        logger.warning(f"Stale schema in Redis for key={cache_key}. Evicting key and regenerating. Details: {e}")
+    except ValidationError:
+        # The stored JSON was written by an older version of the schema.
+        # Delete it and let the caller fall through to PostgreSQL / Gemini.
+        logger.warning("Evicting cache entry with outdated format: %s", key)
         try:
-            redis_client.delete(cache_key)
+            redis_client.delete(key)
         except RedisError:
             pass
         return None
 
-    except RedisError as e:
-        # Fail-Open: If Redis is down or times out after 1.0s, log and fall back to Gemini
-        logger.warning(f"Redis unavailable during GET for key={cache_key}: {e}")
-        return None
 
-
-def set_cached_summary(
-    video_id: str,
-    summary: VideoSummaryResponse,
-    ttl_seconds: int = settings.CACHE_TTL_SECONDS,) -> bool:
-    """Serializes a validated VideoSummaryResponse to JSON and stores it in Redis
-
-    with an atomic TTL expiration timer (SETEX).
-    """
-    cache_key = f"{SUMMARY_KEY_PREFIX}{video_id}"
-
+def set_cached_summary(video_id: str, summary: VideoSummaryResponse) -> None:
+    key = f"{SUMMARY_KEY_PREFIX}{video_id}"
     try:
-        # Fast-path Rust serialization from Pydantic model to UTF-8 JSON string
-        json_payload = summary.model_dump_json()
-
-        # Atomic Set + Expire in a single network round-trip
-        redis_client.setex(
-            name=cache_key,
-            time=ttl_seconds,
-            value=json_payload,
-        )
-        logger.info(f"Cached summary for video_id={video_id} with TTL={ttl_seconds}s")
-        return True
-
+        # SET with ex= stores the value and its expiry in one command.
+        redis_client.set(key, summary.model_dump_json(), ex=settings.CACHE_TTL_SECONDS)
     except RedisError as e:
-        # Fail-Open: Even if caching fails, we still return the generated summary to the user
-        logger.warning(f"Redis unavailable during SETEX for key={cache_key}: {e}")
+        # Not fatal: the summary is already saved in PostgreSQL.
+        logger.warning("Redis SET failed for %s: %s", key, e)
+
+
+def redis_is_up() -> bool:
+    try:
+        return bool(redis_client.ping())
+    except RedisError:
         return False
-    
